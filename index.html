@@ -4510,6 +4510,43 @@ function arrivalShopeeUrls(task){
   // 只有商品資料已不存在，或商品資訊目前完全沒有網址時，才使用舊任務網址備援。
   return parseMultiUrls(task?.shopeeUrl||'');
 }
+
+// 只推薦網址完全涵蓋的待更新品項；開啟網址不代表更新完成。
+function arrivalSharedUrlKey(value){
+  try{
+    const u=new URL(value);
+    if(/(^|\.)shopee\.tw$/i.test(u.hostname)){
+      const m=u.pathname.match(/-i\.(\d+)\.(\d+)\/?$/)||u.pathname.match(/^\/product\/(\d+)\/(\d+)\/?$/);
+      if(m)return 'shopee:'+m[1]+':'+m[2];
+    }
+  }catch(e){}
+  return urlDedupKey(value);
+}
+function arrivalTaskSnapshot(task){
+  return JSON.stringify([String(task.id),task.status,task.itemName,task.code,task.source,
+    task.color,task.beforeStock,task.arrivalQty,task.targetStock,task.batchNo,task.time,
+    arrivalShopeeUrls(task).map(arrivalSharedUrlKey).sort()]);
+}
+function arrivalCompletionPlan(task,rows=state.arrivalUpdates||[]){
+  const base=rows.filter(r=>String(r.id)===String(task.id)||
+    (task.itemName&&r.itemName===task.itemName&&r.status===task.status&&r.source===task.source));
+  const covered=new Set(arrivalShopeeUrls(task).map(arrivalSharedUrlKey));
+  const groups=new Map();
+  for(const r of rows){
+    if(r.status!=='pending'||base.some(b=>String(b.id)===String(r.id)))continue;
+    const key=r.itemName||r.code||String(r.id);
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(r);
+  }
+  const shared=[];
+  if(task.status==='pending'&&covered.size){
+    for(const [name,tasks] of groups){
+      if(tasks.every(r=>{const urls=arrivalShopeeUrls(r);return urls.length&&urls.every(u=>covered.has(arrivalSharedUrlKey(u)))}))shared.push({name,tasks});
+    }
+  }
+  return {base,shared};
+}
+
 function openShopeeLinksByArrivalId(id,event){
   if(event){event.preventDefault();event.stopPropagation();}
   const task=(state.arrivalUpdates||[]).find(x=>String(x.id||'')===String(id||''));
@@ -6341,6 +6378,24 @@ async function updateArrivalTaskStatus(payload){
   if(!id)throw new Error('找不到庫存同步資料');
   if(!allowed.includes(status))throw new Error('庫存同步狀態錯誤');
 
+  // 使用確認視窗中的明確任務清單，不將之後新增的任務一起完成。
+  if(status==='done'&&Array.isArray(payload.confirmedTasks)){
+    const confirmed=payload.confirmedTasks;
+    if(!confirmed.length||!confirmed.some(r=>String(r.id)===id))throw new Error('完成清單錯誤');
+    const ids=[...new Set(confirmed.map(r=>String(r.id)))];
+    const {data:current,error:readError}=await db.from('shopee_stock_tasks').select('*').in('id',ids);
+    dbError(readError);
+    const tasks=(current||[]).map(r=>mapArrivalUpdateTask(r));
+    if(tasks.length!==ids.length||confirmed.some(r=>{
+      const t=tasks.find(t=>String(t.id)===String(r.id));
+      return !t||t.status!=='pending'||arrivalTaskSnapshot(t)!==r.snapshot;
+    }))throw new Error('待更新資料已變動，請重新整理後再確認完成。');
+    const {data:updated,error:updateError}=await db.from('shopee_stock_tasks').update({status:'done'}).in('id',ids).eq('status','pending').select('id');
+    dbError(updateError);
+    return {message:'已標記完成，共 '+(updated||[]).length+' 筆（含勾選的共用品項）'};
+  }
+
+
   // 庫存同步狀態採「同品項、同來源批次套用」：
   // 例如同品項有多個顏色，只要其中一筆按完成 / 忽略，就會把同品項、同目前狀態的資料一起更新，避免一筆一筆點。
   const {data:task,error:taskError}=await db
@@ -6984,10 +7039,36 @@ function setArrivalUpdateFilter(mode){
   state.arrivalUpdateFilter=mode||'pending';
   renderArrivalUpdates();
 }
-function setArrivalUpdateStatus(id,status){
-  callApi('updateArrivalTaskStatus',{id,status},r=>{
-    if(r.message)showCopyToast(r.message);
-  });
+async function setArrivalUpdateStatus(id,status){
+  if(setArrivalUpdateStatus.busy)return;
+  setArrivalUpdateStatus.busy=true;
+  try{
+    const payload={id,status};
+    const task=(state.arrivalUpdates||[]).find(r=>String(r.id)===String(id));
+    if(status==='done'&&task?.status==='pending'){
+      const plan=arrivalCompletionPlan(task);
+      if(plan.shared.length){
+        const snapshots=new Map([...plan.base,...plan.shared.flatMap(g=>g.tasks)].map(r=>[String(r.id),arrivalTaskSnapshot(r)]));
+        const confirmation=appConfirm(
+          '確認「'+task.itemName+'」的全部蝦皮網址已更新完成。\n\n下列品項的全部網址也包含在這次範圍內。請只勾選你已一起更新庫存的品項；取消勾選就會保留待更新。\n只開啟分頁、不曾更新庫存的品項，請勿勾選。',
+          '一起完成共用網址品項',{confirmText:'確認完成',cancelText:'取消'});
+        const choices=plan.shared.map(group=>{
+          const label=document.createElement('label');
+          label.style.cssText='display:flex;align-items:flex-start;gap:10px;margin-top:14px;cursor:pointer';
+          const input=document.createElement('input');input.type='checkbox';input.checked=true;
+          input.style.cssText='width:20px;height:20px;flex-shrink:0;margin-top:3px';
+          const text=document.createElement('span');
+          text.textContent=group.name+'（'+group.tasks.length+' 筆）：'+group.tasks.map(r=>r.code+' '+r.color+' → '+r.targetStock).join('、');
+          label.append(input,text);$('appModalMessage').appendChild(label);
+          return {input,group};
+        });
+        if(!await confirmation)return;
+        const selected=[...plan.base,...choices.filter(c=>c.input.checked).flatMap(c=>c.group.tasks)];
+        payload.confirmedTasks=selected.map(r=>({id:String(r.id),snapshot:snapshots.get(String(r.id))}));
+      }
+    }
+    await callApi('updateArrivalTaskStatus',payload,r=>{if(r.message)showCopyToast(r.message)});
+  }finally{setArrivalUpdateStatus.busy=false;}
 }
 function exportArrivalUpdatesCsv(){
   const h=['狀態','來源','時間','品項','顏色','編號','到貨數','更新前','網站目標庫存','批次','蝦皮網址','訊息'];
