@@ -4333,7 +4333,7 @@ function ensureUrlBatchPicker(){
   return overlay;
 }
 
-function openSelectedUrlBatch(list,label,batchIndex){
+function openSelectedUrlBatch(list,label,batchIndex,opts={}){
   const totalBatches=Math.ceil(list.length/URLS_PER_OPEN_BATCH);
   const start=batchIndex*URLS_PER_OPEN_BATCH;
   const selected=list.slice(start,start+URLS_PER_OPEN_BATCH);
@@ -4370,8 +4370,10 @@ function openSelectedUrlBatch(list,label,batchIndex){
     },index*MULTI_URL_LOAD_DELAY_MS);
   });
 
+  if(opened.length&&typeof opts.onOpened==='function'){try{opts.onOpened(opened.map(x=>x.url))}catch(e){}}
+
   if(typeof showCopyToast==='function'){
-    showCopyToast(`第 ${batchIndex+1}/${totalBatches} 批：正在開啟 ${opened.length} 個網頁`);
+    showCopyToast(`第 ${batchIndex+1}/${totalBatches} 批：正在開啟 ${opened.length} 個網頁${opts.skippedCount?`（已略過 ${opts.skippedCount} 個開過的）`:''}`);
   }
 
   if(blocked.length){
@@ -4385,7 +4387,7 @@ function openSelectedUrlBatch(list,label,batchIndex){
   return false;
 }
 
-function openAllUrlList(list,label){
+function openAllUrlList(list,label,opts={}){
   if(!Array.isArray(list)||!list.length)return false;
 
   const opened=[];
@@ -4417,8 +4419,10 @@ function openAllUrlList(list,label){
     },index*MULTI_URL_LOAD_DELAY_MS);
   });
 
+  if(opened.length&&typeof opts.onOpened==='function'){try{opts.onOpened(opened.map(x=>x.url))}catch(e){}}
+
   if(typeof showCopyToast==='function'){
-    showCopyToast(`全開：正在依序載入 ${opened.length} 個網頁`);
+    showCopyToast(`全開：正在依序載入 ${opened.length} 個網頁${opts.skippedCount?`（已略過 ${opts.skippedCount} 個開過的）`:''}`);
   }
 
   if(blocked.length){
@@ -4432,14 +4436,15 @@ function openAllUrlList(list,label){
   return false;
 }
 
-function showUrlBatchPicker(list,label){
+function showUrlBatchPicker(list,label,opts={}){
   const overlay=ensureUrlBatchPicker();
   const total=list.length;
   const totalBatches=Math.ceil(total/URLS_PER_OPEN_BATCH);
   const desc=overlay.querySelector('#urlBatchPickerDesc');
   const grid=overlay.querySelector('#urlBatchPickerGrid');
 
-  desc.textContent=`${label||'此商品'}共有 ${total} 個網址，每批最多開啟 ${URLS_PER_OPEN_BATCH} 個，共 ${totalBatches} 批。可選擇單一批次，或使用「全開」。`;
+  const skippedText=opts.skippedCount?`（另有 ${opts.skippedCount} 個在這筆異動後已經開過，自動略過）`:'';
+  desc.textContent=`${label||'此商品'}共有 ${total} 個網址${skippedText}，每批最多開啟 ${URLS_PER_OPEN_BATCH} 個，共 ${totalBatches} 批。可選擇單一批次，或使用「全開」。`;
   grid.innerHTML='';
 
   for(let batchIndex=0;batchIndex<totalBatches;batchIndex++){
@@ -4453,7 +4458,7 @@ function showUrlBatchPicker(list,label){
     btn.addEventListener('click',()=>{
       overlay.classList.remove('show');
       overlay.setAttribute('aria-hidden','true');
-      openSelectedUrlBatch(list,label,batchIndex);
+      openSelectedUrlBatch(list,label,batchIndex,opts);
     });
     grid.appendChild(btn);
   }
@@ -4465,7 +4470,7 @@ function showUrlBatchPicker(list,label){
   openAllBtn.addEventListener('click',()=>{
     overlay.classList.remove('show');
     overlay.setAttribute('aria-hidden','true');
-    openAllUrlList(list,label);
+    openAllUrlList(list,label,opts);
   });
   grid.appendChild(openAllBtn);
 
@@ -4476,7 +4481,7 @@ function showUrlBatchPicker(list,label){
   return false;
 }
 
-function openUrlList(urls,label){
+function openUrlList(urls,label,opts={}){
   const raw=Array.isArray(urls)?urls.join('\n'):String(urls||'');
   const list=parseMultiUrls(raw);
 
@@ -4487,10 +4492,10 @@ function openUrlList(urls,label){
 
   // 只有 1～3 個網址時直接開啟；超過 3 個才顯示批次選擇視窗。
   if(list.length<=URLS_PER_OPEN_BATCH){
-    return openSelectedUrlBatch(list,label,0);
+    return openSelectedUrlBatch(list,label,0,opts);
   }
 
-  return showUrlBatchPicker(list,label);
+  return showUrlBatchPicker(list,label,opts);
 }
 function openShopeeLinksByCode(code,event){
   if(event){event.preventDefault();event.stopPropagation();}
@@ -4553,12 +4558,66 @@ function arrivalCompletionPlan(task,rows=state.arrivalUpdates||[]){
   return {base,shared};
 }
 
-function openShopeeLinksByArrivalId(id,event){
+// 庫存同步更新：同一個蝦皮賣場（不論前台或賣家中心網址）用商品編號比對。
+function shopeeListingKey(value){
+  try{
+    const u=new URL(String(value||'').trim());
+    if(/(^|\.)shopee\.tw$/i.test(u.hostname)){
+      const path=u.pathname.replace(/\/+$/,'');
+      let m=path.match(/\/portal\/product\/(\d+)$/);
+      if(m)return 'shopee-item:'+m[1];
+      m=path.match(/-i\.(\d+)\.(\d+)$/)||path.match(/^\/product\/(\d+)\/(\d+)$/);
+      if(m)return 'shopee-item:'+m[2];
+    }
+  }catch(e){}
+  return urlDedupKey(value);
+}
+// 記住這台瀏覽器在庫存同步更新開過哪些賣場、什麼時間開的。
+const ARRIVAL_OPENED_URLS_KEY='arrivalOpenedShopeeUrls';
+const ARRIVAL_OPENED_KEEP_MS=12*60*60*1000;
+const ARRIVAL_OPENED_CLOCK_MARGIN_MS=30*1000;
+function loadArrivalOpenedUrls(){
+  let data={};
+  try{data=JSON.parse(localStorage.getItem(ARRIVAL_OPENED_URLS_KEY)||'{}')||{}}catch(e){data={}}
+  const cutoff=Date.now()-ARRIVAL_OPENED_KEEP_MS;
+  Object.keys(data).forEach(k=>{if(!(Number(data[k])>cutoff))delete data[k]});
+  return data;
+}
+function rememberArrivalOpenedUrls(urls){
+  const data=loadArrivalOpenedUrls();
+  const now=Date.now();
+  (urls||[]).forEach(url=>{const key=shopeeListingKey(url);if(key)data[key]=now});
+  try{localStorage.setItem(ARRIVAL_OPENED_URLS_KEY,JSON.stringify(data))}catch(e){}
+}
+// 網址若在這筆異動「之後」已經開過，頁面當時就是照系統最新數量改的，不必再開。
+function splitArrivalUrlsByOpened(task,urls){
+  const changedAt=Date.parse(task?.updatedAt||task?.createdAt||'');
+  if(!Number.isFinite(changedAt))return {fresh:urls,skipped:[]};
+  const opened=loadArrivalOpenedUrls();
+  const fresh=[],skipped=[];
+  urls.forEach(url=>{
+    const at=Number(opened[shopeeListingKey(url)]);
+    if(at&&at>changedAt+ARRIVAL_OPENED_CLOCK_MARGIN_MS)skipped.push(url);
+    else fresh.push(url);
+  });
+  return {fresh,skipped};
+}
+async function openShopeeLinksByArrivalId(id,event){
   if(event){event.preventDefault();event.stopPropagation();}
   const task=(state.arrivalUpdates||[]).find(x=>String(x.id||'')===String(id||''));
   const p=task?findProduct(task.code):null;
-  const urls=arrivalShopeeUrls(task);
-  return openUrlList(urls,task?.itemName||p?.itemName||'此商品');
+  const label=task?.itemName||p?.itemName||'此商品';
+  const seen=new Set();
+  const urls=arrivalShopeeUrls(task).filter(url=>{const key=shopeeListingKey(url);if(seen.has(key))return false;seen.add(key);return true});
+  if(!urls.length)return openUrlList(urls,label);
+  const {fresh,skipped}=splitArrivalUrlsByOpened(task,urls);
+  if(!fresh.length){
+    const again=await appConfirm(`${label}的 ${urls.length} 個網址，在這筆庫存異動之後都已經開過了，不用再開。\n\n要全部重新開啟嗎？`,'網址都開過了',{confirmText:'重新開啟',cancelText:'取消'});
+    if(again)openUrlList(urls,label,{onOpened:rememberArrivalOpenedUrls});
+    return false;
+  }
+  openUrlList(fresh,label,{onOpened:rememberArrivalOpenedUrls,skippedCount:skipped.length});
+  return false;
 }
 function shopeeLinkHtml(p,label,emptyHtml='-'){
   const urls=parseMultiUrls(p?.shopeeUrl||'');
@@ -4851,6 +4910,8 @@ function mapArrivalUpdateTask(r,productById=null,productByCode=null){
   return {
     id:r.id||'',
     time:fmtTime(r.created_at),
+    createdAt:r.created_at||'',
+    updatedAt:r.updated_at||r.created_at||'',
     status:String(r.status||'pending'),
     source:String(r.source||'arrival'),
     itemName:r.item_name||p?.itemName||'',
