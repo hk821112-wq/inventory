@@ -3849,6 +3849,12 @@ let realtimeChannel=null;
 let realtimeFullRefreshTimer=null;
 let shipSyncPollTimer=null;
 let shipSyncPollRunning=false;
+// 省流量：Realtime 已連線時，輪詢只當備援，60 秒一次；分頁隱藏時不輪詢。
+const SHIP_POLL_MS=60000;
+let realtimeConnected=false;
+let lastPolledSaleAt='';
+const SALE_LOG_COLS='id,product_id,created_at,action,item_name,color,code,cost,price,before_stock,after_stock,status';
+const PRODUCT_SYNC_COLS='id,code,item_name,color,shopee_url,purchase_url,cost,price,current_stock,total_sales,is_sold_out,next_day_delivery,next_day_warning_excluded,long_stock,updated_at';
 let uiFontDelta=0;
 let undoLastActionRunning=false;
 const returnWarningPopupSeen=new Set();
@@ -4965,8 +4971,9 @@ function setupRealtime(){
   realtimeChannel=db.channel('inventory-live-sync')
     .on('postgres_changes',{event:'UPDATE',schema:'public',table:'products'},payload=>handleRealtimeProduct(payload.new))
     .on('postgres_changes',{event:'INSERT',schema:'public',table:'sales_logs'},payload=>handleRealtimeSaleLog(payload.new))
-    .on('postgres_changes',{event:'*',schema:'public',table:'shopee_stock_tasks'},payload=>scheduleRealtimeFullRefresh())
+    .on('postgres_changes',{event:'*',schema:'public',table:'shopee_stock_tasks'},payload=>scheduleArrivalTasksRefresh())
     .subscribe(status=>{
+      realtimeConnected=(status==='SUBSCRIBED');
       if(status==='SUBSCRIBED')console.log('Supabase Realtime 已連線');
       if(status==='CHANNEL_ERROR')console.warn('Supabase Realtime 連線異常，請確認 products / sales_logs 已開啟 Realtime');
     });
@@ -4979,10 +4986,27 @@ function teardownRealtime(){
     db.removeChannel(realtimeChannel);
     realtimeChannel=null;
   }
+  realtimeConnected=false;
+  lastPolledSaleAt='';
+}
+let arrivalTasksRefreshTimer=null;
+function scheduleArrivalTasksRefresh(delay=1200){
+  clearTimeout(arrivalTasksRefreshTimer);
+  arrivalTasksRefreshTimer=setTimeout(refreshArrivalTasks,delay);
+}
+// 蝦皮同步任務有變動時，只重抓任務表，不再重載全部商品與紀錄。
+async function refreshArrivalTasks(){
+  if(!currentUser)return;
+  try{
+    const {data,error}=await db.from('shopee_stock_tasks').select('*').order('created_at',{ascending:false}).limit(500);
+    dbError(error);
+    state.arrivalUpdates=(data||[]).map(r=>mapArrivalUpdateTask(r));
+    if(activeTabId()==='arrivalUpdate')renderArrivalUpdates();
+  }catch(err){console.warn('蝦皮同步任務更新失敗：',err?.message||err)}
 }
 function startShipSyncPolling(){
   if(shipSyncPollTimer)return;
-  shipSyncPollTimer=setInterval(pollShipRealtimeFallback,1200);
+  shipSyncPollTimer=setInterval(()=>pollShipRealtimeFallback(),SHIP_POLL_MS);
 }
 function stopShipSyncPolling(){
   if(shipSyncPollTimer){
@@ -4991,25 +5015,31 @@ function stopShipSyncPolling(){
   }
   shipSyncPollRunning=false;
 }
-async function pollShipRealtimeFallback(){
+async function pollShipRealtimeFallback(force=false){
   if(shipSyncPollRunning||!currentUser)return;
+  if(document.hidden)return;
+  // Realtime 正常時不需要定時輪詢；切換到出貨／紀錄頁時（force）才補抓一次。
+  if(realtimeConnected&&!force)return;
   const tab=activeTabId();
   if(tab!=='ship'&&tab!=='records')return;
   shipSyncPollRunning=true;
   try{
-    const {data,error}=await db
+    let query=db
       .from('sales_logs')
-      .select('*')
+      .select(SALE_LOG_COLS)
       .order('created_at',{ascending:false})
       .limit(50);
+    if(lastPolledSaleAt)query=query.gt('created_at',lastPolledSaleAt);
+    const {data,error}=await query;
     dbError(error);
 
     const rows=data||[];
+    if(rows[0]?.created_at)lastPolledSaleAt=rows[0].created_at;
     const codes=[...new Set(rows.map(r=>normalizeCode(r.code)).filter(Boolean))];
     if(codes.length){
       const {data:productRows,error:productError}=await db
         .from('products')
-        .select('*')
+        .select(PRODUCT_SYNC_COLS)
         .in('code',codes);
       dbError(productError);
       (productRows||[]).forEach(row=>applyRealtimeProductRow(row));
@@ -5037,6 +5067,7 @@ async function pollShipRealtimeFallback(){
     shipSyncPollRunning=false;
   }
 }
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollShipRealtimeFallback(true)});
 function dbError(error){if(error)throw new Error(error.message||String(error))}
 function formatDbUsageMb(value){
   const n=Number(value);
@@ -8117,7 +8148,7 @@ function clearFinishedQueue(){
 }
 function saveSettings(){callApi('updateSettings',{settings:{feePlatform:toNum($('feePlatform').value),feeService:toNum($('feeService').value),feeExtra:toNum($('feeExtra').value),feeOther:toNum($('feeOther').value),shippingBase:toNum($('shippingBase').value),lowStockThreshold:toNum($('lowStockThreshold').value),shipFailVolume:Math.max(0,Math.min(toNum($('shipFailVolume')?.value||80),100))}},()=>updateProductProfitPreview())}
 function doQuickSearch(){const q=$('quickSearch').value.trim(),rows=productRows(q);$('quickResult').innerHTML=!q?'<div class="empty">請輸入查詢內容。</div>':rows.length?rows.slice(0,8).map(p=>`<div class="notice"><strong>${itemPreviewHtml(p,p.itemName)} / ${esc(p.color)}</strong><br>編號：<span class="code">${esc(p.code)}</span><br>現貨：${toNum(p.currentStock)}｜進貨庫存：${totalStock(p)}｜未到貨：${pendingQty(p)}</div>`).join(''):'<div class="empty">查無商品。</div>'}
-function switchTab(tab){document.querySelectorAll('.tab-btn').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('active',e.id===tab));renderCurrentTab();if(tab==='ship'||tab==='records')pollShipRealtimeFallback()}
+function switchTab(tab){document.querySelectorAll('.tab-btn').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('active',e.id===tab));renderCurrentTab();if(tab==='ship'||tab==='records')pollShipRealtimeFallback(true)}
 function dateFileName(){const d=new Date(),p=n=>String(n).padStart(2,'0');return`${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`}
 function csvEscape(v){return'"'+String(v??'').replaceAll('"','""')+'"'}
 function downloadText(text,name,type='text/plain;charset=utf-8'){const blob=new Blob([text],{type}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url)}
