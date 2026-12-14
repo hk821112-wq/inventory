@@ -4082,12 +4082,11 @@ function itemPreviewHtml(product,label){
   if(!text)return '';
   const code=normalizeCode(product?.code||'');
   const urls=parseMultiUrls(product?.shopeeUrl||product?.shopeeUrls||'');
+  const allUrls=productStoreUrls(product);
   const previewAttrs=`class="item-image-preview-trigger" data-item-image-preview="1" data-preview-code="${esc(code)}" data-preview-name="${esc(text)}" tabindex="0"`;
-  if(urls.length){
-    const title=urls.length>1
-      ? `滑鼠移入查看商品圖片；點擊開啟 ${urls.length} 個蝦皮商品後台`
-      : '滑鼠移入查看商品圖片；點擊開啟蝦皮商品後台';
-    return `<a ${previewAttrs} data-preview-shopee="${esc(urls.join('\n'))}" href="${esc(urls[0])}" target="_blank" rel="noopener" title="${esc(title)}" onclick="return openItemPreviewShopee('${esc(code)}',this,event)">${esc(text)}</a>`;
+  if(allUrls.length){
+    const title=`滑鼠移入查看商品圖片；點擊開啟${storeUrlsLabel(product)}`;
+    return `<a ${previewAttrs} data-preview-shopee="${esc(urls.join('\n'))}" data-preview-coupang="${esc(parseMultiUrls(product?.coupangUrl||'').join('\n'))}" href="${esc(allUrls[0])}" target="_blank" rel="noopener" title="${esc(title)}" onclick="return openItemPreviewShopee('${esc(code)}',this,event)">${esc(text)}</a>`;
   }
   return `<span ${previewAttrs} title="滑鼠移入查看商品圖片">${esc(text)}</span>`;
 }
@@ -4482,12 +4481,26 @@ function showUrlBatchPicker(list,label,opts={}){
   return false;
 }
 
+// 品項點擊：蝦皮網址在前、酷澎網址在後，一起開啟（重複的只開一次）。
+function productStoreUrls(p){
+  const shopee=parseMultiUrls(p?.shopeeUrl||p?.shopeeUrls||'');
+  const coupang=parseMultiUrls(p?.coupangUrl||'');
+  return [...new Set([...shopee,...coupang])];
+}
+function storeUrlsLabel(p){
+  const s=parseMultiUrls(p?.shopeeUrl||p?.shopeeUrls||'').length;
+  const c=parseMultiUrls(p?.coupangUrl||'').length;
+  const parts=[];
+  if(s)parts.push(`${s>1?s+' 個':''}蝦皮`);
+  if(c)parts.push(`${c>1?c+' 個':''}酷澎`);
+  return parts.join('＋')+'商品後台';
+}
 function openUrlList(urls,label,opts={}){
   const raw=Array.isArray(urls)?urls.join('\n'):String(urls||'');
   const list=parseMultiUrls(raw);
 
   if(!list.length){
-    appAlert('這個商品沒有設定有效的蝦皮網址','沒有網址');
+    appAlert('這個商品沒有設定有效的網址','沒有網址');
     return false;
   }
 
@@ -4507,8 +4520,7 @@ function openShopeeLinksByCode(code,event){
 function openItemPreviewShopee(code,element,event){
   if(event){event.preventDefault();event.stopPropagation();}
   const p=findProduct(code);
-  const fallback=element?.dataset?.previewShopee||element?.href||'';
-  const urls=parseMultiUrls(p?.shopeeUrl||fallback);
+  const urls=p?productStoreUrls(p):[...new Set([...parseMultiUrls(element?.dataset?.previewShopee||element?.href||''),...parseMultiUrls(element?.dataset?.previewCoupang||'')])];
   return openUrlList(urls,p?.itemName||element?.dataset?.previewName||normalizeCode(code));
 }
 function arrivalShopeeUrls(task){
